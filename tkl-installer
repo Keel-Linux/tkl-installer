@@ -27,8 +27,7 @@ from tkl_installer.installer import (
     copy_installer_log,
     generate_fstab,
     install_grub,
-    prepare_live_media_for_reboot,
-    reboot_now,
+    reboot_without_medium,
     run_extra_commands,
     unpack_rootfs,
 )
@@ -568,14 +567,12 @@ def main() -> int:
 
     if do_reboot:
         ui.step("Preparing installation media for removal...")
-        prepare_live_media_for_reboot()
-        ui.warn(
-            "Please REMOVE the live installation medium (USB/CD/DVD) now,\n"
-            "    then press Enter twice to reboot.",
-        )
-        with contextlib.suppress(EOFError, KeyboardInterrupt):
-            input()
-        reboot_now()
+        if not reboot_without_medium(cfg.mount_root):
+            ui.error(
+                f"{cfg.mount_root} is still mounted, so the installer does"
+                " not reboot. Unmount it, then reboot.",
+            )
+            return 1
     else:
         ui.step(
             "Returning to live environment. You may run the installer again if"

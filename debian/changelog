@@ -1,3 +1,24 @@
+tkl-installer (0.1.2+keel7) trixie; urgency=medium
+
+  * After the eject of the live medium, the installer runs no program and
+    opens no file: it syncs and the kernel reboots (SysRq b). Before, it
+    ran "reboot", and the reboot of systemd at its end executes
+    systemd-shutdown. Both are files of the live root file system, a
+    squashfs on the medium. With the medium out, a file that is not in
+    the page cache gives EIO. The exec of systemd-shutdown failed, and
+    PID 1 stopped with "Failed to execute shutdown binary" (NodeBB ISO,
+    VM 9612 on BR2, 2026-12-03; issue 8). "reboot" gave 0, so the SysRq
+    fallback of 0.1.2+keel5 did not start.
+  * Before the eject, the installer opens the trigger of the reboot and
+    reads in and locks its own pages (mlockall). The prompt to remove the
+    medium is plain text, not a dialog program, and one Enter reboots.
+  * A target that is still mounted gets "umount --recursive" before the
+    eject. When it stays mounted, the installer does not eject and does
+    not reboot, and it says so.
+  * tests/test_reboot.py holds this.
+
+ -- Marcos Méndez <mendez.foto@gmail.com>  Mon, 07 Dec 2026 12:00:00 +0000
+
 tkl-installer (0.1.2+keel6) trixie; urgency=medium
 
   * The GRUB steps (grub-install, update-grub) wait up to 1800 s, not
