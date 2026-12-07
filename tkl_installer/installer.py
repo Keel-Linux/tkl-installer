@@ -2,15 +2,19 @@
 
 from __future__ import annotations
 
+import contextlib
 import logging
 import os
 import shutil
+import sys
 import time
+from collections.abc import Callable
 from glob import glob
 from os.path import dirname, isfile, join
-from typing import Any
+from typing import Any, TextIO
 
 from .config import PartitionScheme  # noqa: TC001
+from . import runner
 from .partitioner import _dev_path
 from .runner import RunError, run, run_output
 
@@ -454,27 +458,126 @@ def prepare_live_media_for_reboot() -> None:
 
 
 SYSRQ_TRIGGER = "/proc/sysrq-trigger"
+PROC_MOUNTS = "/proc/mounts"
+MEDIUM_PROMPT = (
+    "Please REMOVE the live installation medium (USB/CD/DVD) now,\n"
+    "    then press Enter to reboot.\n"
+)
 
 
-def reboot_now() -> None:
-    """Reboot into the installed system, also when the medium is gone.
+def _mounted_under(mount_root: str) -> list[str]:
+    """Return the mount points at or below ``mount_root``."""
+    root = mount_root.rstrip("/")
+    try:
+        with open(PROC_MOUNTS, encoding="utf-8") as handle:
+            points = [line.split()[1] for line in handle if line.strip()]
+    except OSError:
+        return []
+    return [p for p in points if p == root or p.startswith(root + "/")]
 
-    The installer asks the operator to remove the live medium before the
-    reboot. ``reboot`` is a program of that medium: once the medium is
-    out, its exec fails with EIO, and the machine stayed in the live
-    system (VM 9367 on BR1, 2026-11-06: "OSError: [Errno 5] Input/output
-    error: 'reboot'"). The filesystems of the target are unmounted and
-    synced before this, so the kernel's own reboot (SysRq b, which needs no
-    program) is safe as the fallback.
+
+MCL_CURRENT = 1
+
+
+def _lock_in_memory() -> bool:
+    """Read in and lock all pages that this process maps now (mlockall).
+
+    The program files of this process (python3, its libraries, the C
+    library) are files of the live medium too. A page of them that the
+    kernel dropped cannot come back after the eject. mlockall() reads
+    each mapped page in while the medium is there, and keeps it.
+
+    Returns:
+        bool: ``True`` if the pages are locked.
+
+    """
+    try:
+        import ctypes  # noqa: PLC0415 - only needed here, before the eject
+
+        libc = ctypes.CDLL(None, use_errno=True)
+        if libc.mlockall(MCL_CURRENT) != 0:
+            raise OSError(ctypes.get_errno(), "mlockall failed")
+    except (OSError, AttributeError) as exc:
+        log.warning("Could not lock the installer in memory: %s", exc)
+        return False
+    return True
+
+
+def reboot_without_medium(
+    mount_root: str,
+    ask: Callable[[], str] = input,
+    out: TextIO | None = None,
+) -> bool:
+    """Eject the live medium, ask the operator to remove it, then reboot.
+
+    The live root file system is a squashfs on the live medium. Once the
+    medium is out, each read of a file that is not in the page cache fails
+    with EIO. The reboot of systemd reads programs of the medium:
+    ``reboot`` (VM 9367 on BR1, 2026-11-06: "OSError: [Errno 5]
+    Input/output error: 'reboot'"), and at its end ``systemd-shutdown``,
+    which PID 1 executes. When that exec failed, PID 1 stopped with
+    "Failed to execute shutdown binary" and the machine stayed in the live
+    system (VM 9612 on BR2, 2026-12-03). It is a race with the page cache:
+    the install reads the full squashfs, and the memory that the install
+    uses can push the pages of these programs out.
+
+    Thus, after the eject, this function runs no program and opens no
+    file: the trigger of the kernel's reboot is opened before the eject,
+    the pages of this process are read in and locked (mlockall), the
+    prompt is plain text (no dialog program), and the kernel reboots
+    after a sync. The target must be unmounted before: when it stays
+    mounted, the medium stays in and the function returns ``False``.
+
+    Args:
+        mount_root (str): Base path of the target - e.g. ``"/mnt/target"``.
+        ask (Callable[[], str]): Waits for the operator's Enter.
+        out (TextIO | None): Where the prompt goes; ``sys.stdout`` if
+            ``None``.
+
+    Returns:
+        bool: ``False`` if the target stayed mounted and no reboot came.
+
+    """
+    out = out if out is not None else sys.stdout
+    if _mounted_under(mount_root):
+        run(["umount", "--recursive", mount_root], check=False, destructive=True)
+        left = _mounted_under(mount_root)
+        if left and not runner.DRY_RUN:
+            log.error(
+                "%s is still mounted (%s): the installer does not reboot",
+                mount_root,
+                ", ".join(left),
+            )
+            return False
+    trigger = None if runner.DRY_RUN else os.open(SYSRQ_TRIGGER, os.O_WRONLY)
+    try:
+        if trigger is not None:
+            _lock_in_memory()
+        prepare_live_media_for_reboot()
+        if out.isatty():
+            out.write("\033[H\033[2J")
+        out.write("\n\n    " + MEDIUM_PROMPT)
+        out.flush()
+        with contextlib.suppress(EOFError, KeyboardInterrupt):
+            ask()
+        reboot_now(trigger)
+    finally:
+        if trigger is not None:
+            os.close(trigger)
+    return True
+
+
+def reboot_now(trigger: int | None) -> None:
+    """Sync, then reboot by the kernel (SysRq b) with no program.
+
+    Args:
+        trigger (int | None): Open descriptor of /proc/sysrq-trigger;
+            ``None`` in a dry run, which only logs.
+
     """
     os.sync()
-    try:
-        result = run(["reboot"], destructive=True, check=False)
-    except OSError as exc:
-        log.warning("reboot could not run (%s): the kernel reboots", exc)
-    else:
-        if result.returncode == 0:
-            return
-        log.warning("reboot exited %d: the kernel reboots", result.returncode)
-    with open(SYSRQ_TRIGGER, "w", encoding="ascii") as trigger:
-        trigger.write("b")
+    if trigger is None:
+        log.info("[DRY-RUN] Would reboot (SysRq b)")
+        return
+    log.info("The kernel reboots (SysRq b)")
+    os.write(trigger, b"b")
